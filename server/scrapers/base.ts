@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { fetchPublicText } from '../publicHttp';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
 import { BANK_MAP } from '../../shared/banks';
@@ -11,6 +12,7 @@ import type {
 } from '../../shared/types';
 import {
   analyzeCampaignText,
+  effectiveReturn,
   parseTurkishNumber,
   toTurkishLower,
 } from '../analyzer/restrictionExtractor';
@@ -51,6 +53,7 @@ export interface CampaignDraft {
 }
 
 export interface ResearchCampaignItem {
+  researchedAt: string;
   id: string;
   bankId: BankId;
   title: string;
@@ -108,14 +111,11 @@ export async function fetchText(
   options: FetchOptions = {},
 ): Promise<{ text: string; status: number; finalUrl: string }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
   try {
-    const response = await fetch(url, {
+    const response = await fetchPublicText(url, {
       method: options.method ?? 'GET',
-      signal: controller.signal,
-      redirect: 'follow',
+      timeoutMs,
+      maxBytes: 8_000_000,
       headers: {
         'User-Agent': SCRAPER_USER_AGENT,
         Accept:
@@ -127,27 +127,17 @@ export async function fetchText(
       body: options.body,
     });
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} (${url})`);
-    }
-
-    const text = await response.text();
+    const { text } = response;
     if (isLikelyWafChallenge(text)) {
       throw new Error(`WAF/bot koruması engeli (${url})`);
     }
 
-    return {
-      text,
-      status: response.status,
-      finalUrl: response.url || url,
-    };
+    return response;
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (err instanceof Error && ['AbortError', 'TimeoutError'].includes(err.name)) {
       throw new Error(`İstek zaman aşımına uğradı (${timeoutMs}ms): ${url}`);
     }
     throw err;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -302,9 +292,10 @@ const TURKISH_MONTHS: Record<string, number> = {
 };
 
 function formatIsoDate(year: number, month: number, day: number): string | undefined {
-  if (year < 2020 || year > 2035 || month < 1 || month > 12 || day < 1 || day > 31) {
+  if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
     return undefined;
   }
+  if (new Date(Date.UTC(year, month - 1, day)).getUTCDate() !== day) return undefined;
   const mm = String(month).padStart(2, '0');
   const dd = String(day).padStart(2, '0');
   return `${year}-${mm}-${dd}`;
@@ -330,7 +321,7 @@ export function parseTurkishDateToIso(raw?: string | null): string | undefined {
   if (dotnetMatch) {
     const d = new Date(Number(dotnetMatch[1]));
     if (!Number.isNaN(d.getTime())) {
-      return d.toISOString().slice(0, 10);
+      return istanbulDay(d.getTime());
     }
   }
 
@@ -361,11 +352,20 @@ export function extractDateRangeFromText(text: string): {
   startDate?: string;
   endDate?: string;
 } {
-  const lower = toTurkishLower(text.slice(0, 1200));
+  const lower = toTurkishLower(text.slice(0, 5000));
+  // Prefer an explicit participation window over dates in a points/settlement clause.
+  const explicit = lower.split(/\n|[.!?]\s+/)
+    .find(line => /kampanya.{0,100}tarihleri\s+arasında\s+geçerli/.test(line));
+  const window = parseWindow(explicit ?? lower);
+  if (!window || (window.startDate && window.endDate && window.startDate > window.endDate)) return {};
+  return window;
+}
+
+function parseWindow(lower: string): { startDate?: string; endDate?: string } | undefined {
 
   // Pattern 1: "1 - 31 Aralık 2026"
   const sameMonth = lower.match(
-    /(\d{1,2})\s*[-–]\s*(\d{1,2})\s+(ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+(\d{4})/,
+    /(?<!\d)(\d{1,2})\s*[-–]\s*(\d{1,2})\s+(ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+(\d{4})/,
   );
   if (sameMonth) {
     const month = TURKISH_MONTHS[sameMonth[3]];
@@ -403,22 +403,52 @@ export function extractDateRangeFromText(text: string): {
   }
 
   // Pattern 4: "31 Aralık 2026 tarihine kadar"
-  const untilVerbal = lower.match(
-    /(\d{1,2}\s+(?:ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+\d{4})\s*tarihine\s+kadar/,
-  );
-  if (untilVerbal) {
-    return { endDate: parseTurkishDateToIso(untilVerbal[1]) };
+  const until = /(\d{1,2}\s+(?:ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+\d{4})\s*tarihine\s+kadar/g;
+  for (const match of lower.matchAll(until)) {
+    const before = lower.slice(Math.max(0, match.index - 65), match.index);
+    const after = lower.slice(match.index + match[0].length).split(/[.!?\n]/)[0].slice(0, 180);
+    if (/yüklen|kullanılma|harcanma|açık kal|geri alın|devam ettir|yansıtıl/.test(after)) continue;
+    if (/kampanya.{0,65}$/.test(before) || /katıl|başvur|geçerli fırsat/.test(after)) {
+      return { endDate: parseTurkishDateToIso(match[1]) };
+    }
   }
 
-  return {};
+  return undefined;
 }
 
-export function isCampaignExpired(endDate?: string): boolean {
-  if (!endDate) return false;
-  const parsed = Date.parse(`${endDate}T23:59:59Z`);
-  if (Number.isNaN(parsed)) return false;
-  // Allow 1-day timezone buffer
-  return parsed < Date.now() - 24 * 60 * 60 * 1000;
+const turkeyDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Istanbul', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+export function istanbulDay(now = Date.now()): string {
+  return turkeyDate.format(now);
+}
+
+export function isCampaignExpired(endDate?: string, now = Date.now()): boolean {
+  return Boolean(endDate && endDate < istanbulDay(now));
+}
+
+function rewardDates(terms: string) {
+  let rewardLoadDate: string | undefined;
+  let rewardExpiryDate: string | undefined;
+  const date = String.raw`(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2}\s+[a-zçğıöşü]+\s+\d{4})`;
+  const load = new RegExp(String.raw`(${date})(?:\s+tarihin(?:de|e kadar)|['’]?[dt][ae])[^.;\n]{0,90}?(?:yüklenecek|yüklenir|yansıyacak|yansıtılacak|yatırılacak)`);
+  const expiry = new RegExp(String.raw`(?:son kullan(?:ım|ma) tarihi\s*:?\s*(${date})|(${date})(?:\s+tarihine|['’]?y?[ae]) kadar (?:kullanıl|harcan))`);
+  for (const clause of toTurkishLower(terms).split(/\n|[;.!?]\s+/)) {
+    if (!/\d/.test(clause) || /ilave\s+\w*puan/.test(clause)) continue;
+    const end = clause.match(expiry);
+    rewardExpiryDate ??= parseTurkishDateToIso(end?.[1] ?? end?.[2]);
+    if (!/(?:borç|iptal|iade edil)/.test(clause)) {
+      rewardLoadDate ??= parseTurkishDateToIso(clause.match(load)?.[1]);
+    }
+  }
+  return { rewardLoadDate, rewardExpiryDate };
+}
+
+export function isCampaignListing(terms: string): boolean {
+  const lower = toTurkishLower(terms);
+  return lower.includes('kampanyalarda ara') && lower.includes('kampanyaları filtrele') &&
+    !/(?:kampanya koşulları|katılım koşulları|kampanya detayları)/.test(lower);
 }
 
 export function slugifyTurkish(input: string): string {
@@ -670,6 +700,9 @@ export function extractRewardText(
   if (unitMatch) {
     const num = parseTurkishNumber(unitMatch[1]);
     const formatted = num ? num.toLocaleString('tr-TR') : unitMatch[1];
+    if (rewardAmountTL && num !== rewardAmountTL) {
+      return rewardAmountTL.toLocaleString('tr-TR') + ' TL ' + unitMatch[2];
+    }
     const hasVaran = /varan|kadar/i.test(unitMatch[0]);
     return `${formatted} TL${hasVaran ? "'ye varan" : ''} ${unitMatch[2].replace(/\s+/g, ' ').trim()}`;
   }
@@ -825,7 +858,18 @@ export function buildCampaign(
       : draft.rawTermsText,
   ).slice(0, 12_000);
   const title = sanitizePlainText(draft.title, 260);
-  const analyzed = analyzeCampaignText(cleanTerms, { title });
+  const dateRange = extractDateRangeFromText(cleanTerms);
+  let { rewardLoadDate, rewardExpiryDate } = rewardDates(cleanTerms);
+  const useWindow = (rewardLoadDate && draft.endDate === rewardLoadDate) ||
+    (rewardExpiryDate && draft.endDate === rewardExpiryDate) ||
+    /kampanya.{0,100}tarihleri\s+arasında\s+geçerli/.test(toTurkishLower(cleanTerms));
+  const endDate = (useWindow && dateRange.endDate) || draft.endDate || dateRange.endDate;
+  const start = (useWindow && dateRange.startDate) || draft.startDate || dateRange.startDate;
+  const startDate = endDate && start && start > endDate ? undefined : start;
+
+  if (startDate && rewardLoadDate && rewardLoadDate < startDate) rewardLoadDate = undefined;
+  if (startDate && rewardExpiryDate && rewardExpiryDate < startDate) rewardExpiryDate = undefined;
+  const analyzed = analyzeCampaignText(cleanTerms, { title, startDate, endDate });
 
   const rewardAmountTL =
     draft.rewardAmountTL !== undefined
@@ -838,24 +882,12 @@ export function buildCampaign(
       ? analyzed.minSpendTL
       : (draft.minSpendTL ?? null);
 
-  let effectiveReturnPct: number | null = analyzed.effectiveReturnPct;
-  if (rewardAmountTL !== null && minSpendTL !== null && minSpendTL > 0) {
-    const pct = (rewardAmountTL / minSpendTL) * 100;
-    if (pct > 0 && pct <= 100) {
-      effectiveReturnPct = Math.round(pct * 10) / 10;
-    }
-  }
+  const { perTransactionTL, transactionCount, discountPct } = analyzed;
+  const effectiveReturnPct = effectiveReturn(rewardAmountTL, minSpendTL, discountPct);
 
   const category =
     draft.category ??
     classifyCampaignCategory(title, draft.sourceCategoryHint, cleanTerms);
-
-  const dateRange =
-    !draft.startDate || !draft.endDate
-      ? extractDateRangeFromText(cleanTerms)
-      : {};
-  const startDate = draft.startDate ?? dateRange.startDate;
-  const endDate = draft.endDate ?? dateRange.endDate;
 
   const id =
     draft.id?.trim() || `${draft.bankId}-${slugifyTurkish(title).slice(0, 52)}`;
@@ -883,11 +915,16 @@ export function buildCampaign(
     rewardText,
     rewardAmountTL,
     minSpendTL,
+    perTransactionTL,
+    transactionCount,
+    discountPct,
     effectiveReturnPct,
     category,
     startDate,
     endDate,
-    isOngoing: draft.isOngoing ?? (!endDate ? true : false),
+    rewardLoadDate,
+    rewardExpiryDate,
+    isOngoing: !endDate && draft.isOngoing === true,
     officialUrl: draft.officialUrl.trim(),
     cardBrands,
     participationMethod,
@@ -911,6 +948,7 @@ export function buildCampaign(
 // ---------------------------------------------------------------------------
 
 interface ResearchFileSchema {
+  researchedAt?: string;
   campaigns?: ResearchCampaignItem[];
 }
 
@@ -937,7 +975,9 @@ function loadAllResearchFiles(): Map<BankId, ResearchCampaignItem[]> {
         for (const item of parsed.campaigns) {
           if (!item?.bankId || !item?.title || !item?.rawTermsText) continue;
           const existing = map.get(item.bankId) ?? [];
-          existing.push(item);
+          const researchedAt = item.researchedAt || parsed.researchedAt;
+          if (!researchedAt || !Number.isFinite(Date.parse(researchedAt))) continue;
+          existing.push({ ...item, researchedAt });
           map.set(item.bankId, existing);
         }
       } catch (err) {
@@ -1079,7 +1119,7 @@ export function mergeLiveWithBaseline(
   const seenDraftUrls = new Set<string>();
   for (const draft of liveDrafts) {
     const cleanTerms = cleanTextWhitespace(draft.rawTermsText);
-    if (cleanTerms.length < 120) continue;
+    if (cleanTerms.length < 120 || isCampaignListing(cleanTerms)) continue;
     const normUrl = normalizeUrlForDedup(draft.officialUrl);
     if (seenDraftUrls.has(normUrl)) continue;
     seenDraftUrls.add(normUrl);
@@ -1125,37 +1165,32 @@ export function mergeLiveWithBaseline(
 
     const baselineMatch = baselineMatchByDraftIdx.get(i);
     if (baselineMatch) {
+      const window = extractDateRangeFromText(cleanTerms);
+      const exactUrl = normUrl === normalizeUrlForDedup(baselineMatch.officialUrl);
+      const samePeriod = exactUrl && !isCampaignExpired(baselineMatch.endDate, Date.parse(checkedAt)) &&
+        (!draft.startDate || draft.startDate === baselineMatch.startDate) &&
+        (!draft.endDate || draft.endDate === baselineMatch.endDate) &&
+        (!window.startDate || window.startDate === baselineMatch.startDate) &&
+        (!window.endDate || window.endDate === baselineMatch.endDate);
       const mergedDraft: CampaignDraft = {
         ...draft,
         id: ensureUniqueId(baselineMatch.id),
-        title: draft.title.trim().length >= 10 ? draft.title : baselineMatch.title,
-        shortSummary: baselineMatch.shortSummary,
-        rewardText: draft.rewardText || baselineMatch.rewardText,
-        rewardAmountTL:
-          draft.rewardAmountTL !== undefined
-            ? draft.rewardAmountTL
-            : baselineMatch.rewardAmountTL,
-        minSpendTL:
-          draft.minSpendTL !== undefined
-            ? draft.minSpendTL
-            : baselineMatch.minSpendTL,
-        category: baselineMatch.category,
-        startDate: draft.startDate || baselineMatch.startDate,
-        endDate: draft.endDate || baselineMatch.endDate,
-        isOngoing: baselineMatch.isOngoing,
-        cardBrands:
-          baselineMatch.cardBrands.length > 0
-            ? baselineMatch.cardBrands
-            : draft.cardBrands,
-        participationMethod:
-          baselineMatch.participationMethod || draft.participationMethod,
+        startDate: draft.startDate ?? window.startDate ?? (samePeriod ? baselineMatch.startDate : undefined),
+        endDate: draft.endDate ?? window.endDate ?? (samePeriod ? baselineMatch.endDate : undefined),
+        // A recurring URL identifies a campaign, but terms and amounts can change.
+        category: draft.category ?? classifyCampaignCategory(
+          draft.title, draft.sourceCategoryHint ?? baselineMatch.category, cleanTerms,
+        ),
         rawTermsText: cleanTerms,
         sourceType: 'live_scraped',
-        isFeaturedTrap: baselineMatch.isFeaturedTrap,
+        isFeaturedTrap: draft.isFeaturedTrap ?? baselineMatch.isFeaturedTrap,
       };
 
       usedUrls.add(normUrl);
-      finalCampaigns.push(buildCampaign(mergedDraft, checkedAt));
+      const live = buildCampaign(mergedDraft, checkedAt);
+      if (exactUrl && !live.endDate && isCampaignExpired(baselineMatch.endDate, Date.parse(checkedAt))) continue;
+      if (!live.hasClawbackRisk) delete live.isFeaturedTrap;
+      finalCampaigns.push(live);
     } else {
       const draftCat =
         draft.category ??
@@ -1211,23 +1246,26 @@ export function mergeLiveWithBaseline(
           sourceType: 'verified_snapshot',
           isFeaturedTrap: base.isFeaturedTrap,
         },
-        checkedAt,
+        base.researchedAt,
       ),
     );
   }
 
+  const now = Date.parse(checkedAt);
+  const active = finalCampaigns.filter(c => !isCampaignExpired(c.endDate ?? c.rewardExpiryDate, now));
+
   // Sort: featured traps & higher risk first for crisp default ordering
-  finalCampaigns.sort((a, b) => {
+  active.sort((a, b) => {
     const trapDiff = Number(Boolean(b.isFeaturedTrap)) - Number(Boolean(a.isFeaturedTrap));
     if (trapDiff !== 0) return trapDiff;
     if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
     return (b.rewardAmountTL ?? 0) - (a.rewardAmountTL ?? 0);
   });
 
-  const liveCount = finalCampaigns.filter((c) => c.sourceType === 'live_scraped').length;
-  const snapshotCount = finalCampaigns.length - liveCount;
+  const liveCount = active.filter((c) => c.sourceType === 'live_scraped').length;
+  const snapshotCount = active.length - liveCount;
 
-  return { campaigns: finalCampaigns, liveCount, snapshotCount };
+  return { campaigns: active, liveCount, snapshotCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,10 +1277,9 @@ export async function runBankSync(
   adapter: () => Promise<LiveAdapterResult>,
 ): Promise<SyncBankResult> {
   const startedMs = Date.now();
-  const checkedAt = new Date().toISOString();
-
   try {
     const liveResult = await adapter();
+    const checkedAt = new Date().toISOString();
     const { campaigns, liveCount, snapshotCount } = mergeLiveWithBaseline(
       bankId,
       liveResult.drafts,
@@ -1251,8 +1288,6 @@ export async function runBankSync(
 
     let syncStatus: BankSyncStatus;
     if (liveCount > 0 && snapshotCount === 0 && !liveResult.partialFailures) {
-      syncStatus = 'live_scraped';
-    } else if (liveCount >= 4 && liveCount >= snapshotCount * 2) {
       syncStatus = 'live_scraped';
     } else if (liveCount > 0) {
       syncStatus = 'partial';
@@ -1271,7 +1306,7 @@ export async function runBankSync(
       noteParts.push(`${snapshotCount} doğrulanmış referans kayıt eklendi`);
     }
     if (liveResult.partialFailures && liveResult.partialFailures > 0) {
-      noteParts.push(`${liveResult.partialFailures} detay sayfası atlandı`);
+      noteParts.push(`${liveResult.partialFailures} kaynak veya detay sayfasına ulaşılamadı`);
     }
 
     return {
@@ -1281,11 +1316,14 @@ export async function runBankSync(
       snapshotCount,
       totalCount: campaigns.length,
       campaigns,
-      lastSyncedAt: checkedAt,
+      lastAttemptedAt: checkedAt,
+      lastSyncedAt: liveCount > 0 ? checkedAt : null,
       durationMs: Date.now() - startedMs,
       scraperNote: noteParts.join(' • ') || undefined,
+      error: liveCount === 0 ? 'Canlı kampanya alınamadı.' : undefined,
     };
   } catch (err) {
+    const checkedAt = new Date().toISOString();
     const errorMsg = err instanceof Error ? err.message : String(err);
     const { campaigns, liveCount, snapshotCount } = mergeLiveWithBaseline(
       bankId,
@@ -1300,7 +1338,8 @@ export async function runBankSync(
       snapshotCount,
       totalCount: campaigns.length,
       campaigns,
-      lastSyncedAt: checkedAt,
+      lastAttemptedAt: checkedAt,
+      lastSyncedAt: liveCount > 0 ? checkedAt : null,
       durationMs: Date.now() - startedMs,
       scraperNote:
         campaigns.length > 0

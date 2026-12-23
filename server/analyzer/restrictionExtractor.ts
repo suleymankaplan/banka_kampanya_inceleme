@@ -1,30 +1,16 @@
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { fetchPublicText } from '../publicHttp';
+export { assertSafePublicUrl, isPrivateOrReservedIp } from '../publicHttp';
 import * as cheerio from 'cheerio';
 import type {
   AnalyzeResponse,
+  CampaignMetrics,
   HighlightSpan,
   Restriction,
   RestrictionCategory,
   RiskLevel,
 } from '../../shared/types';
 
-export interface AnalyzedCampaignText {
-  title: string;
-  summary: string;
-  riskScore: number;
-  riskLevel: RiskLevel;
-  hasClawbackRisk: boolean;
-  commitmentMonths: number | null;
-  bonusExpiryDays: number | null;
-  rewardAmountTL: number | null;
-  minSpendTL: number | null;
-  effectiveReturnPct: number | null;
-  restrictions: Restriction[];
-  checklist: string[];
-  highlightSpans: HighlightSpan[];
-  rawText: string;
-}
+export type AnalyzedCampaignText = Omit<AnalyzeResponse, 'fetchedFromUrl'>;
 
 export interface FetchedUrlContent {
   title: string;
@@ -285,7 +271,7 @@ function inferCampaignPeriod(chunks: SentenceChunk[]): CampaignDatePeriod | null
   const rangeNumericRegex =
     /(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\s*[-–—]\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/;
   const rangeSameMonthRegex =
-    /(\d{1,2})\s*[-–—]\s*(\d{1,2})\s+(ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+(202\d)/i;
+    /(?<!\d)(\d{1,2})\s*[-–—]\s*(\d{1,2})\s+(ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+(202\d)/i;
   const rangeFullVerbalRegex =
     /(\d{1,2}\s+(?:ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)(?:\s+202\d)?)\s*[-–—]\s*(\d{1,2}\s+(?:ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+202\d)/i;
 
@@ -324,6 +310,9 @@ function inferCampaignPeriod(chunks: SentenceChunk[]): CampaignDatePeriod | null
     if (fullVerbal) {
       const end = parseDateFromTurkish(fullVerbal[2]);
       const start = parseDateFromTurkish(fullVerbal[1], end?.getUTCFullYear());
+      if (start && end && start > end && !/\d{4}/.test(fullVerbal[1])) {
+        start.setUTCFullYear(start.getUTCFullYear() - 1);
+      }
       if (start && end && end.getTime() >= start.getTime()) {
         return { start, end };
       }
@@ -421,26 +410,12 @@ function extractCommitmentMonths(
   );
   if (futureDateMatch) {
     const targetDate = parseDateFromTurkish(futureDateMatch[1]);
-    if (targetDate) {
-      const now = new Date();
+    if (targetDate && campaignPeriod) {
       const targetDay = targetDate.getUTCDate();
       let refDate: Date;
-      if (campaignPeriod) {
-        if (targetDay <= 5) {
-          refDate = campaignPeriod.start;
-        } else if (targetDay >= 25) {
-          refDate = campaignPeriod.end;
-        } else {
-          refDate = new Date(
-            Math.round((campaignPeriod.start.getTime() + campaignPeriod.end.getTime()) / 2),
-          );
-        }
-      } else {
-        refDate =
-          targetDay <= 5
-            ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
-            : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-      }
+      if (targetDay <= 5) refDate = campaignPeriod.start;
+      else if (targetDay >= 25) refDate = campaignPeriod.end;
+      else refDate = new Date((campaignPeriod.start.getTime() + campaignPeriod.end.getTime()) / 2);
 
       if (targetDate.getTime() > refDate.getTime()) {
         const diffDays = (targetDate.getTime() - refDate.getTime()) / (1000 * 60 * 60 * 24);
@@ -528,17 +503,29 @@ function isExcludedOrUpperBoundSpend(lowerText: string, matchEnd: number): boole
   return false;
 }
 
-function extractFinancialMetrics(lowerText: string): {
-  rewardAmountTL: number | null;
-  minSpendTL: number | null;
-  effectiveReturnPct: number | null;
-} {
+export function effectiveReturn(
+  reward: number | null, spend: number | null, discount: number | null,
+): number | null {
+  const ratio = reward && spend ? reward / spend * 100 : null;
+  const pct = discount !== null ? Math.min(discount, ratio ?? discount) : ratio;
+  return pct && pct > 0 && pct <= 100 ? Math.round(pct * 10) / 10 : null;
+}
+
+function extractFinancialMetrics(lowerText: string, title = ''): CampaignMetrics {
+  // Separate secondary offers from the individual cardholder's spend/reward pair.
+  if (/bireysel/.test(lowerText) && !/esnaf|kobi/.test(title)) {
+    lowerText = lowerText.split('\n').filter(line => !/esnaf ve kobi/.test(line)).join('\n');
+  }
+  lowerText = lowerText.replace(/[\d.,]+\s*tl\s+ve\s+üzeri\s+alışverişlerde\s+peşin fiyatına\s+\d+\s+taksit/g, '');
+
+  let perTransactionTL: number | null = null;
+  let transactionCount: number | null = null;
   const rewardCandidates: number[] = [];
   const totalRewardCandidates: number[] = [];
 
   // Reward amounts: "toplam 1.000 TL bonus", "500 TL Worldpuan", "1.500 TL ParaPuan", "5.000 TL Jest Lira"
   const rewardKeywords =
-    '(?:bonus|worldpuan|maxipuan|parapuan|pazaramapuan|chip[-\\s]?para|parafpara|bankkart\\s+lira|jest\\s+lira|mil\\s+puan|puan|nakit\\s+iade|ekstre\\s+indirimi|indirim|hediye|ödül|iade|artı\\s+bakiye)';
+    '(?:bonus|opet\\s+puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[-\\s]?para|parafpara|bankkart\\s+lira|jest\\s+lira|mil\\s+puan|puan|nakit\\s+iade|ekstre\\s+indirimi|indirim|hediye|ödül|iade|artı\\s+bakiye)';
 
   const totalRewardRegex = new RegExp(
     `(?:toplam(?:da)?|en\\s+fazla|maksimum|azami|en\\s+çok)\\s+(?:en\\s+fazla\\s+)?([\\d.,]+(?:\\s*bin)?)\\s*tl(?:['’]?(?:ye|ya|lik|lık)?\\s*(?:varan|kadar|değerinde))?(?:\\s+\\d+\\s+gün\\s+geçerli)?\\s*${rewardKeywords}`,
@@ -565,6 +552,24 @@ function extractFinancialMetrics(lowerText: string): {
     if (val !== null && val >= 5 && val <= 250_000) rewardCandidates.push(val);
   }
 
+  // A monetary equivalent in the headline may be absent from the detail page,
+  // or represent the combined value of a base and a new-customer reward.
+  const headline = title.split(/,\s*ticari\s+/)[0].matchAll(directRewardRegex);
+  for (const match of headline) {
+    const amount = parseTurkishNumber(match[1]);
+    const unit = match[0].split(/\s+/).at(-1);
+    if (!amount || amount > 250_000 || !unit || !lowerText.includes(unit)) continue;
+    const supplementaryOnly = /ilave\s+maxipuan/.test(lowerText) && unit !== 'maxipuan';
+    const combined = rewardCandidates.includes(amount) && rewardCandidates.some(
+      value => value < amount && rewardCandidates.includes(amount - value),
+    );
+    if (!rewardCandidates.length || combined || supplementaryOnly) totalRewardCandidates.push(amount);
+  }
+  const mileage = lowerText.match(/([\d.,]+)\s*tl['’]?ye varan uçak bileti değerinde [\d.,]+\s+mil puan/);
+  if (mileage) {
+    const value = parseTurkishNumber(mileage[1]);
+    if (value) totalRewardCandidates.push(value);
+  }
   const rewardAmountTL =
     totalRewardCandidates.length > 0
       ? Math.max(...totalRewardCandidates)
@@ -606,6 +611,7 @@ function extractFinancialMetrics(lowerText: string): {
     //    "2.000 TL ve üzeri her peşin alışverişiniz için 125 TL"
     //    "3.000 TL ve üzeri (tek seferde) market harcamasına 200 TL, toplam 2.000 TL"
     const perTxRegexes = [
+      /([\d.,]+)\s*tl\s+ve\s+üzeri\s+(?:harcamaya|alışverişe|işleme)\s+([\d.,]+)\s*tl(?=\s*,\s*toplam(?:da)?\s+[\d.,]+\s*tl)/gi,
       /her\s+([\d.,]+(?:\s*bin)?)\s*tl(?:['’]?(?:lik|lık))?\s*(?:ve\s+(?:üzeri|üstü)\s+)?(?:[a-zçğıöşü,/\s()-]{0,45}?)(?:alışveriş\S*|harcama\S*|işlem\S*|ödeme\S*)(?:\s+(?:ile|için))?\s+([\d.,]+)(?:\s*tl)?/gi,
       /([\d.,]+(?:\s*bin)?)\s*tl\s+ve\s+(?:üzeri|üstü)\s+(?:her\s+|(?:\(tek\s+seferde\)\s+))(?:[a-zçğıöşü,/\s()-]{0,55}?)(?:alışveriş\S*|harcama\S*|işlem\S*|ödeme\S*)(?:\s+(?:ile|için))?\s+([\d.,]+)(?:\s*tl)?/gi,
       /tek\s+seferde\s+(?:yapılacak\s+|yapacağınız\s+)?([\d.,]+(?:\s*bin)?)\s*tl\s+ve\s+(?:üzeri|üstü)\s+(?:[a-zçğıöşü,/\s()-]{0,45}?)(?:alışveriş\S*|harcama\S*|işlem\S*|ödeme\S*)(?:\s+(?:ile|için))?\s+([\d.,]+)\s*tl\s*,\s*toplam/gi,
@@ -653,6 +659,8 @@ function extractFinancialMetrics(lowerText: string): {
           const computed = perSpend * totalTxCount;
           if (multiStepSpendTL === null || computed > multiStepSpendTL) {
             multiStepSpendTL = computed;
+            perTransactionTL = perSpend;
+            transactionCount = totalTxCount;
           }
         }
       }
@@ -666,14 +674,19 @@ function extractFinancialMetrics(lowerText: string): {
   let repeatCountSpendTL: number | null = null;
   if (totalSpendTL === null && multiStepSpendTL === null) {
     const repeatBeforeRegex =
-      /(\d+|iki|üç|dört|beş|altı)\s*(?:defa|kez|adet)\s+([\d.,]+(?:\s*bin)?)\s*tl/gi;
+      /(\d+|iki|üç|dört|beş|altı)\s*(?:defa|kez|adet|(?:farklı|ayrı)\s+günde(?:\s+yap(?:ılacak|acağınız|ılan))?)\s+([\d.,]+(?:\s*bin)?)\s*tl/gi;
     for (const m of lowerText.matchAll(repeatBeforeRegex)) {
+      const clause = lowerText.slice(m.index, m.index + m[0].length + 100).split(/[;!\n]|\.\s/)[0];
+      if (/kazanama|kazanılama|kazanmay|hak\s+edeme|yetersiz|geçerli\s+değil/.test(clause)) continue;
       const count = parseTurkishSmallInt(m[1]);
       const perSpend = parseTurkishNumber(m[2]);
       if (count && count >= 2 && count <= 20 && perSpend && perSpend >= 50) {
         const computed = perSpend * count;
-        repeatCountSpendTL =
-          repeatCountSpendTL === null ? computed : Math.max(repeatCountSpendTL, computed);
+        if (repeatCountSpendTL === null || computed > repeatCountSpendTL) {
+          repeatCountSpendTL = computed;
+          perTransactionTL = perSpend;
+          transactionCount = count;
+        }
       }
     }
 
@@ -688,8 +701,11 @@ function extractFinancialMetrics(lowerText: string): {
           : Number.parseInt(rawOrd, 10);
       if (perSpend && perSpend >= 50 && Number.isFinite(count) && count >= 2 && count <= 20) {
         const computed = perSpend * count;
-        repeatCountSpendTL =
-          repeatCountSpendTL === null ? computed : Math.max(repeatCountSpendTL, computed);
+        if (repeatCountSpendTL === null || computed > repeatCountSpendTL) {
+          repeatCountSpendTL = computed;
+          perTransactionTL = perSpend;
+          transactionCount = count;
+        }
       }
     }
   }
@@ -756,30 +772,30 @@ function extractFinancialMetrics(lowerText: string): {
     }
   }
 
-  const minSpendTL =
+  // A combination of independent promotions has no single qualifying spend.
+  const bundle = /[2-9]\s+(?:ayrı\s+)?kampanyaya katılım/.test(lowerText) ||
+    (lowerText.match(/kampanyası detayları için tıklayın/g)?.length ?? 0) > 1;
+  const minSpendTL = bundle ? null :
     totalSpendTL ?? multiStepSpendTL ?? repeatCountSpendTL ?? tieredSpendTL ?? singleSpendTL;
-
-  // Effective return percentage
-  let effectiveReturnPct: number | null = null;
-  if (rewardAmountTL !== null && minSpendTL !== null && minSpendTL > 0) {
-    const pct = (rewardAmountTL / minSpendTL) * 100;
-    if (pct > 0 && pct <= 100) {
-      effectiveReturnPct = Math.round(pct * 10) / 10;
-    }
-  } else {
-    // Check explicit percentage discount/cashback like "%5 anında indirim", "%10 bonus", "%20 iade"
-    const pctMatch = lowerText.match(
-      /%\s*(\d+(?:[.,]\d+)?)\s*(?:(?:anında|nakit|ek|ekstra|kadar|varan)\s+){0,2}(?:indirim|bonus|puan|iade|chip[- ]?para|worldpuan|maxipuan|parafpara|bankkart\s+lira|kazan)/,
-    );
-    if (pctMatch) {
-      const pct = Number(pctMatch[1].replace(',', '.'));
-      if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
-        effectiveReturnPct = Math.round(pct * 10) / 10;
-      }
-    }
+  if (bundle) {
+    perTransactionTL = null;
+    transactionCount = null;
   }
 
-  return { rewardAmountTL, minSpendTL, effectiveReturnPct };
+  // A supplementary points promotion can advertise a rate on points earned,
+  // independent of the spending rate for this campaign.
+  const rateText = lowerText
+    .replace(/(?:ilave|ekstra)\s+%\s*\d+(?:[.,]\d+)?\s*(?:maxipuan|puan|bonus)/g, '')
+    .replace(/%\s*\d+(?:[.,]\d+)?\s+indirim\s+kuponu/g, '');
+  const pctMatch = rateText.match(
+    /%\s*(\d+(?:[.,]\d+)?)\s*(?:['’]?si\s+değerinde\s+|oranında,?\s+(?:aylık\s+[\d.,]+\s*tl\s+)?)?(?:(?:anında|nakit|ek|ekstra|kadar|varan|ekstre)\s+){0,2}(?:indirim|bonus|puan|iade|chip[- ]?para|worldpuan|maxipuan|parafpara|bankkart\s+lira|kazan)/,
+  );
+  const pct = Number(pctMatch?.[1].replace(',', '.'));
+  const discountPct = !bundle && pct > 0 && pct <= 100 ? pct : null;
+  return {
+    rewardAmountTL, minSpendTL, discountPct, perTransactionTL, transactionCount,
+    effectiveReturnPct: effectiveReturn(rewardAmountTL, minSpendTL, discountPct),
+  };
 }
 
 function addHighlightFromMatch(
@@ -880,6 +896,10 @@ function buildSummary(params: {
     return `Yüksek kısıtlılık: ${joined} bulunuyor. Harcama yapmadan ince puntoları mutlaka kontrol edin.`;
   }
 
+  if (categories.has('commitment') && commitmentMonths === null) {
+    return 'Açık kalma veya düzenli ödeme şartı var. Süresi belirlenemedi.';
+  }
+
   if (riskLevel === 'medium') {
     const notes: string[] = [];
     if (categories.has('enrollment')) notes.push('harcama öncesi katılım');
@@ -899,6 +919,8 @@ function buildChecklist(params: {
   commitmentMonths: number | null;
   bonusExpiryDays: number | null;
   minSpendTL: number | null;
+  perTransactionTL: number | null;
+  transactionCount: number | null;
   restrictions: Restriction[];
 }): string[] {
   const { hasClawbackRisk, commitmentMonths, bonusExpiryDays, minSpendTL, restrictions } = params;
@@ -941,11 +963,15 @@ function buildChecklist(params: {
     );
   }
 
-  if (byCategory.has('spend_threshold')) {
-    const spendText = minSpendTL ? `${minSpendTL.toLocaleString('tr-TR')} TL ` : '';
-    items.push(
-      `Tek seferde ${spendText}alt tutar, farklı gün veya aynı gün aynı işyerinde tek işlem kuralına göre harcamalarınızı planlayın.`,
-    );
+  if (byCategory.has('spend_threshold') || minSpendTL) {
+    if (params.transactionCount && params.perTransactionTL && minSpendTL) {
+      items.push(
+        `En az ${params.perTransactionTL.toLocaleString('tr-TR')} TL tutarında ${params.transactionCount} işlem planlayın (toplam ${minSpendTL.toLocaleString('tr-TR')} TL). Farklı gün koşulunu kontrol edin.`,
+      );
+    } else {
+      const amount = minSpendTL ? ` (${minSpendTL.toLocaleString('tr-TR')} TL)` : '';
+      items.push(`Harcama eşiğini${amount} ve geçerli işlem koşullarını kontrol edin.`);
+    }
   }
 
   if (byCategory.has('channel_limit')) {
@@ -994,12 +1020,14 @@ function buildChecklist(params: {
  */
 export function analyzeCampaignText(
   rawTermsText: string,
-  options?: { title?: string },
+  options?: { title?: string; startDate?: string; endDate?: string },
 ): AnalyzedCampaignText {
   const rawText = rawTermsText ?? '';
   const lowerText = toTurkishLowerSameLength(rawText);
   const chunks = segmentSentences(rawText, lowerText);
-  const campaignPeriod = inferCampaignPeriod(chunks);
+  const campaignPeriod = options?.startDate && options.endDate
+    ? { start: new Date(options.startDate), end: new Date(options.endDate) }
+    : inferCampaignPeriod(chunks);
 
   const restrictions: Restriction[] = [];
   const candidateSpans: CandidateSpan[] = [];
@@ -1019,7 +1047,7 @@ export function analyzeCampaignText(
 
   // --- Rule patterns ---
   const expiryOnlyGuardRegex =
-    /kullanılmayan\s+(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül|tutar|mil)/;
+    /kullanılmayan\s+(?:[^\n.;]{0,40}?\s+)?(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül|tutar|mil)/;
   const clawbackTriggerContextRegex =
     /(?:iptal|iade|talimat|taahhüt|borç|kapat|bozul|şart|erken|mahsup|tahsil|ödenmeme|yerine\s+getirilme|eksikliğinde)/;
 
@@ -1033,7 +1061,7 @@ export function analyzeCampaignText(
     /(?:(?:en\s+az\s+|sonraki\s+)?(?:\d+|bir|iki|üç|dört|beş|altı|on\s*iki|yirmi\s*dört)\s*(?:yıl|sene|ay)\s*(?:boyunca|süreyle|süresince|içinde|içerisinde)?(?:[^.;]{0,75})?(?:açık\s+kal|açık\s+tut|aktif\s+kal|devam\s+et|iptal\s+etme|iptal\s+edilme|kapatmama|kapatılma|düzenli\s+(?:olarak\s+)?öden|kesintisiz|taahhüt|ödenmesi\s+(?:gerek|zorunlu|şart)|kalması\s+(?:gerek|zorunlu)|geçerli\s+olma|tanımlı\s+olma|tahsilat)|(?:en\s+az\s+)?\d{2,3}\s*gün\s*(?:boyunca|süreyle|süresince)?\s*(?:açık\s+kal|iptal\s+etme|iptal\s+edilme|kapatmama|kapatılma)|(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{1,2}\s+(?:ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık)\s+\d{4})(?:\s+dahil|['’]?(?:y?[ae])?\s*(?:tarihine\s+)?kadar)\s*(?:\(\s*\d+\s*(?:ay|yıl)\s*\)\s*)?.{0,120}(?:açık\s+kal|açık\s+tut|geçerli\s+olma|devam\s+ettir|tanımlı\s+olma|iptal\s+edilme)|(?:açık\s+kalma\s+şartı|açık\s+tutulması\s+gerek|aktif\s+kalma\s+şartı|taahhüt\s+(?:süresi|verilmesi|kapsamında|şartı)|iptal\s+edilmemesi\s+(?:gerek|zorunlu)|kapatılmaması\s+(?:gerek|zorunlu)|düzenli\s+olarak\s+ödenmesi\s+(?:gerek|zorunlu)|en\s+az\s+\d+\s*(?:kere|kez|adet)\s*(?:fatura\s+)?(?:tahsilat|ödenmesi)))/;
 
   const expiryRegex =
-    /(?:kullanılmayan\s+(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül|tutar|mil)(?:lar|ler|ı|i|u|ü)?\s*.{0,55}(?:geri\s+alın|silin|iptal|sona\s+er|sıfırlan)|(?:son\s+kullanım|son\s+kullanma|geçerlilik)\s+tarihi|(?:kullanım\s+süresi|geçerlilik\s+süresi)\s*(?:yalnızca\s+|sadece\s+)?\d+\s*(?:gün|hafta|ay)|(?:\d+|bir|iki|üç)\s*(?:gün|hafta|ay)\s*geçerli\s+(?:parapuan|bonus|puan|worldpuan|maxipuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira)|(?:kazanılan|yüklenen)\s+(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül)(?:lar|ler|ı|i|u|ü)?\s*.{0,75}(?:kullanılmalı|harcanmalı|kullanılabilir|kullanılması\s+gerek|tarihine\s+kadar|gün\s+içinde|hafta\s+içinde|ay\s+içinde)|(?:\d+|bir|iki|üç)\s*(?:gün|hafta|ay)\s*(?:içinde|içerisinde)\s*(?:kullanılmayan|harcanmayan|kullanılmalı|harcanmalı|kullanılmazsa)|tarihine\s+kadar\s+(?:kullanılabilir|kullanılmalıdır|harcanabilir|geçerlidir|kullanılmayan))/;
+    /(?:kullanılmayan\s+(?:[^\n.;]{0,40}?\s+)?(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül|tutar|mil)(?:lar|ler|ı|i|u|ü)?\s*.{0,55}(?:geri\s+alın|silin|iptal|sona\s+er|sıfırlan)|(?:son\s+kullanım|son\s+kullanma|geçerlilik)\s+tarihi|(?:kullanım\s+süresi|geçerlilik\s+süresi)\s*(?:yalnızca\s+|sadece\s+)?\d+\s*(?:gün|hafta|ay)|(?:\d+|bir|iki|üç)\s*(?:gün|hafta|ay)\s*geçerli\s+(?:parapuan|bonus|puan|worldpuan|maxipuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira)|(?:kazanılan|yüklenen)\s+(?:bonus|puan|worldpuan|maxipuan|parapuan|pazaramapuan|chip[- ]?para|parafpara|bankkart\s+lira|jest\s+lira|ödül)(?:lar|ler|ı|i|u|ü)?\s*.{0,75}(?:kullanılmalı|harcanmalı|kullanılabilir|kullanılması\s+gerek|tarihine\s+kadar|gün\s+içinde|hafta\s+içinde|ay\s+içinde)|(?:\d+|bir|iki|üç)\s*(?:gün|hafta|ay)\s*(?:içinde|içerisinde)\s*(?:kullanılmayan|harcanmayan|kullanılmalı|harcanmalı|kullanılmazsa)|tarihine\s+kadar\s+(?:kullanılabilir|kullanılmalıdır|harcanabilir|geçerlidir|kullanılmayan))/;
 
   const enrollmentRegex =
     /(?:(?:harcama(?:dan|larınızdan)?|alışveriş(?:ten|inizden)?|işlem(?:den|inizden)?|talimat(?:tan|larınızdan)?)\s+önce\s+.{0,45}(?:katıl|başvur|onay|kayıt|sms)|(?:bonusflaş|juzdan|işcep|maximum\s+mobil|world\s+mobil|bankkart\s+mobil|cepte\s+kazan|kartınla\s+kazan|paraf\s+mobil|denizkartım|cepteteb|qnb\s+mobil|garanti\s+bbva\s+mobil|akbank\s+mobil|vakıfbank\s+mobil).{0,60}(?:hemen\s+katıl|katıl|başvur|buton|tuş|tıkla|kampanyaya\s+dahil)|(?:"|'|“)?(?:hemen\s+)?katıl(?:"|'|”)?\s*(?:buton|tuş|seçeneğ|tıkla|bas)|sms\s+(?:gönder(?:il|erek|me|mesi)?|ile\s+katıl|kayıt|onay)|\d{4}['’]?[ae]\s*(?:ücretli\s+)?(?:sms|mesaj)\s*(?:gönder|at)|(?:kampanya|referans)\s+kodu(?:nun)?\s+(?:girilmesi|kullanılması)\s+zorunlu|kampanyaya\s+(?:katılım\s+zorunlu|önceden\s+katıl|kayıt\s+olunması\s+gerek|dahil\s+olmak\s+için.{0,40}(?:katıl|sms|başvur)))/;
@@ -1069,21 +1097,32 @@ export function analyzeCampaignText(
     // 1. CLAWBACK (deduplicated: keep at most 1 clawback restriction, upgrading to severe if found)
     const isExpiryOnlyPhrase =
       expiryOnlyGuardRegex.test(lower) && !clawbackTriggerContextRegex.test(lower);
-    const isRetailRefundOnlySentence =
+    const previous = chunks[chunkIdx - 1]?.lower ?? '';
+    const refundContinuation = /(?:iade|işlemin iptal)/.test(previous) &&
+      /(?:yeterli|bulunma|yoksa|eksik)/.test(lower) && /borç/.test(lower);
+    const isRetailRefundOnlySentence = refundContinuation || (
       /(?:iade|iptal\s+ve\s+iade|ürün\s+iadesi|alışverişin\s+iade|harcamanın\s+iptal|işlem(?:in|lerin)?\s+iptal)/.test(
         lower,
       ) &&
       !/(?:talimat|taahhüt|kredi\s+kart(?:ını|larını)|kart(?:ın|ı)\s+kapat|hesab(?:ın|ı)\s+kapat|abonelik|tahsilat|erken\s+iptal|açık\s+kal|devam\s+ettir)/.test(
         lower,
-      );
+      ));
 
-    if (!isExpiryOnlyPhrase) {
-      if (severeClawbackRegex.test(lower) && !isRetailRefundOnlySentence) {
+    const isHeading = /geri\s+alım\s+tarih(?:leri|i)\s*[:.]?$/.test(lower);
+    const isNetSpend = /borç kaydedilen tutar üzerinden/.test(lower) && !/geri alın/.test(lower);
+    // Keep offsets intact and preserve other independent clauses.
+    const positive = lower.replace(
+      /(?:geri\s+alınma(?:z|y|dı|malı|mış|ması\s+için)|borç\s+(?:olarak\s+)?(?:yansıtılma|kaydedilme)|mahsup\s+edilme|geri\s+alım\s+(?:yok|yapılma))\S*/g,
+      (part) => ' '.repeat(part.length),
+    );
+    const positiveChunk = { ...chunk, lower: positive };
+    if (!isExpiryOnlyPhrase && !isHeading && !isNetSpend) {
+      if (severeClawbackRegex.test(positive) && !isRetailRefundOnlySentence) {
         hasClawbackRisk = true;
         hasSevereClawback = true;
         addHighlightFromMatch(
           candidateSpans,
-          chunk,
+          positiveChunk,
           severeClawbackRegex,
           'clawback',
           'critical',
@@ -1106,7 +1145,7 @@ export function analyzeCampaignText(
         } else {
           pushRestriction('clawback', severeObj);
         }
-      } else if (generalClawbackRegex.test(lower) || severeClawbackRegex.test(lower)) {
+      } else if (generalClawbackRegex.test(positive) || severeClawbackRegex.test(positive)) {
         const isRefundOnly = isRetailRefundOnlySentence;
         hasClawbackRisk = true;
         const severity: RiskLevel = isRefundOnly ? 'high' : 'critical';
@@ -1114,8 +1153,8 @@ export function analyzeCampaignText(
 
         addHighlightFromMatch(
           candidateSpans,
-          chunk,
-          severeClawbackRegex.test(lower) ? severeClawbackRegex : generalClawbackRegex,
+          positiveChunk,
+          severeClawbackRegex.test(positive) ? severeClawbackRegex : generalClawbackRegex,
           'clawback',
           severity,
           isRefundOnly ? 'İade/İptalde Geri Alım' : 'Geri Alım (Clawback)',
@@ -1426,7 +1465,7 @@ export function analyzeCampaignText(
   }
 
   // Extract financial numbers
-  const { rewardAmountTL, minSpendTL, effectiveReturnPct } = extractFinancialMetrics(lowerText);
+  const metrics = extractFinancialMetrics(lowerText, toTurkishLower(options?.title ?? ''));
 
   // Calibrated risk score (0 - 100)
   const presentCategories = new Set(restrictions.map((r) => r.category));
@@ -1486,7 +1525,7 @@ export function analyzeCampaignText(
     hasClawbackRisk,
     commitmentMonths,
     bonusExpiryDays,
-    minSpendTL,
+    ...metrics,
     restrictions,
   });
 
@@ -1502,9 +1541,7 @@ export function analyzeCampaignText(
     hasClawbackRisk,
     commitmentMonths,
     bonusExpiryDays,
-    rewardAmountTL,
-    minSpendTL,
-    effectiveReturnPct,
+    ...metrics,
     restrictions,
     checklist,
     highlightSpans,
@@ -1515,123 +1552,6 @@ export function analyzeCampaignText(
 // ============================================================================
 // SSRF-Protected URL Fetcher & Cheerio Text Extractor
 // ============================================================================
-
-function isPrivateOrReservedIPv4(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a >= 224) return true; // multicast & reserved
-  return false;
-}
-
-export function isPrivateOrReservedIp(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  const version = isIP(ip);
-  if (version === 4) {
-    return isPrivateOrReservedIPv4(ip);
-  }
-  if (version === 6) {
-    if (ip === '::' || ip === '::1') return true;
-    // IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1
-    if (ip.startsWith('::ffff:')) {
-      const tail = ip.slice(7);
-      if (isIP(tail) === 4) return isPrivateOrReservedIPv4(tail);
-      const hexPair = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-      if (hexPair) {
-        const hi = Number.parseInt(hexPair[1], 16);
-        const lo = Number.parseInt(hexPair[2], 16);
-        const mapped = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-        return isPrivateOrReservedIPv4(mapped);
-      }
-      return true;
-    }
-    // Unique local fc00::/7, link-local fe80::/10, multicast ff00::/8
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
-    if (/^fe[89ab]/i.test(ip)) return true;
-    if (ip.startsWith('ff')) return true;
-    return false;
-  }
-  return true;
-}
-
-/**
- * Validates that a URL is strictly public http/https and does not point to
- * localhost, loopback, link-local, RFC1918 private networks, or internal hosts.
- */
-export async function assertSafePublicUrl(urlString: string): Promise<URL> {
-  let parsed: URL;
-  try {
-    parsed = new URL(urlString.trim());
-  } catch {
-    throw new Error('Geçersiz URL formatı. Lütfen http:// veya https:// ile başlayan geçerli bir adres girin.');
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Güvenlik kısıtı: Yalnızca http:// ve https:// protokollerine izin verilir.');
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new Error('Güvenlik kısıtı: Kullanıcı bilgisi içeren URL adresleri kabul edilmez.');
-  }
-
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!hostname) {
-    throw new Error('Geçersiz alan adı.');
-  }
-
-  if (
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal') ||
-    hostname === '0.0.0.0' ||
-    hostname === '::1'
-  ) {
-    throw new Error('Güvenlik kısıtı: Yerel veya dahili ağ adreslerine (localhost/private IP) istek yapılamaz.');
-  }
-
-  // Reject numeric/octal/hex IP obfuscations like http://2130706433 or http://0x7f000001
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(hostname)) {
-    throw new Error('Güvenlik kısıtı: Doğrudan sayısal IP adreslerine izin verilmez.');
-  }
-
-  if (isIP(hostname) !== 0) {
-    if (isPrivateOrReservedIp(hostname)) {
-      throw new Error('Güvenlik kısıtı: Özel (private) veya yerel IP adreslerine istek yapılamaz.');
-    }
-    return parsed;
-  }
-
-  let resolved: Array<{ address: string; family: number }>;
-  try {
-    resolved = await lookup(hostname, { all: true });
-  } catch {
-    throw new Error(`Alan adı çözümlenemedi: ${hostname}`);
-  }
-
-  if (!resolved.length) {
-    throw new Error(`Alan adı için IP kaydı bulunamadı: ${hostname}`);
-  }
-
-  for (const entry of resolved) {
-    if (isPrivateOrReservedIp(entry.address)) {
-      throw new Error('Güvenlik kısıtı: Hedef alan adı özel/yerel bir IP adresine çözümlendi.');
-    }
-  }
-
-  return parsed;
-}
 
 function extractReadableTextFromHtml(html: string): { title: string; text: string } {
   const $ = cheerio.load(html);
@@ -1702,61 +1622,17 @@ const DEFAULT_USER_AGENT =
  * 10-second timeout, and Cheerio HTML-to-text extraction.
  */
 export async function fetchAndExtractUrlText(url: string): Promise<FetchedUrlContent> {
-  const maxRedirects = 5;
-  let currentUrl = (await assertSafePublicUrl(url)).toString();
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10_000);
-
   try {
-    let response: Response | null = null;
-
-    for (let hop = 0; hop <= maxRedirects; hop++) {
-      response = await fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': DEFAULT_USER_AGENT,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
-          'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.7,en;q=0.5',
-          'Cache-Control': 'no-cache',
-        },
-      });
-
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) break;
-        const resolvedNext = new URL(location, currentUrl).toString();
-        currentUrl = (await assertSafePublicUrl(resolvedNext)).toString();
-        continue;
-      }
-
-      break;
-    }
-
-    if (!response) {
-      throw new Error('Sayfa indirilemedi.');
-    }
-    if (!response.ok) {
-      throw new Error(`Sayfa yüklenemedi (HTTP ${response.status}). Banka sitesi bot koruması uyguluyor olabilir; kampanya metnini kopyalayıp doğrudan yapıştırabilirsiniz.`);
-    }
-
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    if (
-      contentType &&
-      !contentType.includes('text/html') &&
-      !contentType.includes('text/plain') &&
-      !contentType.includes('application/xhtml+xml')
-    ) {
-      throw new Error(`Desteklenmeyen içerik türü: ${contentType}`);
-    }
-
-    const bodyText = await response.text();
-    if (bodyText.length > 3_000_000) {
-      throw new Error('Sayfa boyutu analiz limitini aşıyor.');
-    }
-
+    const { text: bodyText, finalUrl: currentUrl, contentType } = await fetchPublicText(url, {
+      timeoutMs: 10_000,
+      maxBytes: 3_000_000,
+      allowedTypes: ['text/html', 'text/plain', 'application/xhtml+xml'],
+      headers: {
+        'User-Agent': DEFAULT_USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,text/plain',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.5',
+      },
+    });
     if (contentType.includes('text/plain')) {
       return {
         title: new URL(currentUrl).hostname,
@@ -1778,12 +1654,10 @@ export async function fetchAndExtractUrlText(url: string): Promise<FetchedUrlCon
       finalUrl: currentUrl,
     };
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (err instanceof Error && ['AbortError', 'TimeoutError'].includes(err.name)) {
       throw new Error('URL isteği 10 saniye içinde yanıt vermedi (zaman aşımı).');
     }
     throw err;
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 

@@ -190,7 +190,13 @@ export function ExplorerView({
           </p>
           <p className="mt-1 text-[11px] text-slate-500">
             {stats
-              ? `${stats.liveCampaigns} canlı • ${stats.verifiedSnapshotCampaigns} doğrulanmış`
+              ? [
+                  stats.liveCampaigns + ' canlı',
+                  stats.verifiedSnapshotCampaigns + ' arşiv',
+                  stats.totalCampaigns > stats.liveCampaigns + stats.verifiedSnapshotCampaigns
+                    ? (stats.totalCampaigns - stats.liveCampaigns - stats.verifiedSnapshotCampaigns) + ' önceki taramadan'
+                    : null,
+                ].filter(Boolean).join(' • ')
               : 'Yükleniyor...'}
           </p>
         </div>

@@ -122,7 +122,7 @@ export async function scrapeQnb(): Promise<SyncBankResult> {
       (b) => !seen.has(normalizeUrlForDedup(b.officialUrl)),
     );
 
-    let partialFailures = 0;
+    let partialFailures = [p1, p2, p3, p4, mainRes].filter(r => r.status === 'rejected').length;
     if (baselineUrlsToFetch.length > 0) {
       const extraSettled = await Promise.allSettled(
         baselineUrlsToFetch.map(async (b) => {
@@ -137,8 +137,6 @@ export async function scrapeQnb(): Promise<SyncBankResult> {
             url: finalUrl || b.officialUrl,
             title: extracted.title || b.title,
             categoryHint: b.category,
-            startDate: b.startDate,
-            endDate: b.endDate,
             cleanTerms: extracted.text,
           } satisfies QnbCandidate;
         }),
@@ -146,7 +144,7 @@ export async function scrapeQnb(): Promise<SyncBankResult> {
       for (const r of extraSettled) {
         if (r.status === 'fulfilled' && r.value) {
           candidates.push(r.value);
-        } else if (r.status === 'rejected') {
+        } else {
           partialFailures++;
         }
       }

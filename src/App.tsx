@@ -66,7 +66,9 @@ export function App() {
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isFiltering, setIsFiltering] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [explorerError, setExplorerError] = useState<string | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const overviewVersion = useRef(0);
 
   // Sync states
   const [isSyncingAll, setIsSyncingAll] = useState(false);
@@ -133,6 +135,7 @@ export function App() {
 
   // Load overview data (all campaigns snapshot, banks, stats)
   const loadOverviewData = useCallback(async (showSpinner = false) => {
+    const version = ++overviewVersion.current;
     if (showSpinner) setIsRefreshing(true);
     try {
       const [allRes, banksRes, statsRes] = await Promise.all([
@@ -140,23 +143,26 @@ export function App() {
         fetchBanks(),
         fetchStats(),
       ]);
+      if (version !== overviewVersion.current) return allRes.campaigns;
       setAllCampaigns(allRes.campaigns);
       setTotalCampaigns(allRes.total);
       setBanks(banksRes.banks);
       setStats(statsRes);
       setUpdatedAt(banksRes.updatedAt ?? statsRes.lastUpdatedAt ?? allRes.updatedAt);
-      setExplorerError(null);
+      setOverviewError(null);
       return allRes.campaigns;
     } catch (err) {
       const message =
         err instanceof ApiError
           ? err.message
           : 'Sunucu verileri alınırken bir hata oluştu.';
-      setExplorerError(message);
+      if (version === overviewVersion.current) setOverviewError(message);
       return null;
     } finally {
-      setIsInitialLoading(false);
-      setIsRefreshing(false);
+      if (version === overviewVersion.current) {
+        setIsInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
@@ -166,6 +172,14 @@ export function App() {
 
   // Fetch filtered campaigns from API whenever filters change
   useEffect(() => {
+    if (isInitialLoading) return;
+    if (filters.bank === 'all' && filters.category === 'all' && filters.riskLevel === 'all' &&
+        !filters.clawbackOnly && !filters.noCommitment && !debouncedQuery && filters.sort === 'risk_desc') {
+      setFilteredCampaigns(allCampaigns);
+      setFilterError(null);
+      setIsFiltering(false);
+      return;
+    }
     const controller = new AbortController();
     let cancelled = false;
 
@@ -187,7 +201,7 @@ export function App() {
         if (!cancelled) {
           setFilteredCampaigns(res.campaigns);
           setTotalCampaigns(res.total);
-          setExplorerError(null);
+          setFilterError(null);
         }
       } catch (err) {
         if (cancelled) return;
@@ -196,7 +210,8 @@ export function App() {
           err instanceof ApiError
             ? err.message
             : 'Kampanyalar filtrelenirken bir hata oluştu.';
-        setExplorerError(message);
+        setFilteredCampaigns([]);
+        setFilterError(message);
       } finally {
         if (!cancelled) {
           setIsFiltering(false);
@@ -218,18 +233,19 @@ export function App() {
     filters.noCommitment,
     filters.sort,
     debouncedQuery,
-    updatedAt,
+    isInitialLoading,
+    allCampaigns,
   ]);
 
   // Clean out stale compare IDs once campaigns are loaded
   useEffect(() => {
-    if (allCampaigns.length === 0) return;
+    if (isInitialLoading || overviewError) return;
     const validIds = new Set(allCampaigns.map((c) => c.id));
     setCompareIds((prev) => {
       const next = prev.filter((id) => validIds.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [allCampaigns]);
+  }, [allCampaigns, isInitialLoading, overviewError]);
 
   // Derived data
   const featuredTrap = useMemo(
@@ -328,12 +344,20 @@ export function App() {
     );
     try {
       const result = await syncAllBanks();
-      await loadOverviewData(false);
-      pushToast(
-        'success',
-        'Tüm bankalar senkronize edildi',
-        `${result.totalCampaigns} kampanya (${result.totalLiveCount} canlı) ${(result.durationMs / 1000).toFixed(1)} sn içinde güncellendi.`,
-      );
+      const loaded = await loadOverviewData(false);
+      const failed = result.results.filter(r => r.error || !r.liveCount).length;
+      const partial = result.results.filter(r => r.syncStatus === 'partial').length;
+      if (!loaded) {
+        pushToast('error', 'Tarama sonrası veriler yüklenemedi');
+      } else if (failed || partial) {
+        pushToast(
+          failed === result.results.length ? 'error' : 'warning',
+          failed === result.results.length ? 'Canlı tarama başarısız' : 'Tarama kısmen tamamlandı',
+          `${failed} banka taranamadı, ${partial} banka kısmen tarandı. ${loaded.length} kampanya listeleniyor.`,
+        );
+      } else {
+        pushToast('success', 'Tüm bankalar güncellendi', `${loaded.length} kampanya listeleniyor.`);
+      }
     } catch (err) {
       const message =
         err instanceof ApiError
@@ -351,12 +375,17 @@ export function App() {
       setSyncingBankIds((prev) => ({ ...prev, [bankId]: true }));
       try {
         const result = await syncSingleBank(bankId);
-        await loadOverviewData(false);
-        pushToast(
-          'success',
-          `${bankName} güncellendi`,
-          `${result.totalCount} kampanya (${result.liveCount} canlı, ${result.snapshotCount} doğrulanmış).`,
-        );
+        const loaded = await loadOverviewData(false);
+        if (!loaded) {
+          pushToast('error', 'Tarama sonrası veriler yüklenemedi');
+        } else if (result.error || !result.liveCount) {
+          pushToast('error', bankName + ' taranamadı', 'Önceki kayıtlar veya mevcut arşiv gösteriliyor.');
+        } else {
+          const partial = result.syncStatus === 'partial';
+          pushToast(partial ? 'warning' : 'success',
+            bankName + (partial ? ' kısmen güncellendi' : ' güncellendi'),
+            result.liveCount + ' kampanya canlı tarandı.');
+        }
       } catch (err) {
         const message =
           err instanceof ApiError
@@ -411,7 +440,7 @@ export function App() {
             banks={banks}
             filters={filters}
             isLoading={isInitialLoading || isFiltering}
-            error={explorerError}
+            error={overviewError ?? filterError}
             comparedIds={comparedIdsSet}
             onFiltersChange={handleFiltersChange}
             onResetFilters={handleResetFilters}

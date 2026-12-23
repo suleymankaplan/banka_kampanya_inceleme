@@ -15,9 +15,11 @@ import { BANK_MAP, CAMPAIGN_CATEGORY_LABELS } from '../../shared/banks';
 import type { Campaign } from '../../shared/types';
 import {
   formatCommitmentLabel,
+  hasCommitment,
   formatExpiryLabel,
   formatPercent,
   formatTL,
+  formatSpend,
   getRestrictionPillLabel,
   getRiskTheme,
   sortRestrictionsByImpact,
@@ -322,7 +324,7 @@ export function CompareView({
                   </td>
                   {selectedCampaigns.map((c) => (
                     <td key={c.id} className="p-4 font-mono-num text-sm font-semibold text-slate-700">
-                      {c.minSpendTL !== null ? formatTL(c.minSpendTL) : 'Harcama / Talimat Koşullu'}
+                      {c.minSpendTL !== null ? formatSpend(c) : 'Harcama / Talimat Koşullu'}
                     </td>
                   ))}
                 </tr>
@@ -409,10 +411,10 @@ export function CompareView({
                     <td key={c.id} className="p-4">
                       <span
                         className={`font-mono-num text-sm font-bold ${
-                          c.commitmentMonths ? 'text-red-600' : 'text-emerald-700'
+                          hasCommitment(c) ? 'text-red-600' : 'text-emerald-700'
                         }`}
                       >
-                        {formatCommitmentLabel(c.commitmentMonths)}
+                        {formatCommitmentLabel(c)}
                       </span>
                     </td>
                   ))}

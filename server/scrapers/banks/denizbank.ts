@@ -18,6 +18,7 @@ export async function scrapeDenizbank(): Promise<SyncBankResult> {
   return runBankSync('denizbank', async () => {
     const candidates: CandidateItem[] = [];
 
+    let partialFailures = 0;
     // 1. Primary SSR card campaign catalog on denizkartim.com
     try {
       const { text: html } = await fetchText(
@@ -59,7 +60,7 @@ export async function scrapeDenizbank(): Promise<SyncBankResult> {
         },
       );
     } catch {
-      // Proceed with baseline live URLs if listing fails
+      partialFailures++;
     }
 
     // 2. Include verified MobilDeniz & DenizKartım live URLs (fatura, yeni müşteri, market, seyahat, e-ticaret)
@@ -68,8 +69,6 @@ export async function scrapeDenizbank(): Promise<SyncBankResult> {
         url: base.officialUrl,
         title: base.title,
         categoryHint: base.category,
-        startDate: base.startDate,
-        endDate: base.endDate,
       });
     }
 
@@ -117,10 +116,10 @@ export async function scrapeDenizbank(): Promise<SyncBankResult> {
     );
 
     const drafts: CampaignDraft[] = [];
-    let partialFailures = 0;
+
     for (const r of settled) {
       if (r.status === 'fulfilled' && r.value) drafts.push(r.value);
-      else if (r.status === 'rejected') partialFailures++;
+      else partialFailures++;
     }
 
     return {

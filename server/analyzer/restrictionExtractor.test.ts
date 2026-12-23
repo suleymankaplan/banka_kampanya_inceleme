@@ -231,6 +231,7 @@ Katılım otomatik olarak gerçekleşir, ek başvuru veya puan son kullanım sı
 
   it('handles verbatim live-scraped HTML patterns (Garanti tanımlı olması, İş Bankası date-span, VakıfBank cross-sentence expiry)', () => {
     const garantiLive = `
+Kampanya 1-31 Aralık 2026 tarihleri arasında geçerlidir.
 NASIL KAZANIRIM?
 Bonus bireysel kredi kartlarınız ile verilecek 6 yeni otomatik fatura talimatı için toplam 800 TL bonus kazanılacaktır.
 Kampanya kapsamında yüklenen bonusun geri alınmaması için; 1 Haziran 2027 dahil kampanya süresinde tanımlanan fatura talimatı adedi kadar faturanın kredi kartınıza tanımlı olması ve en az 3 kere fatura tahsilatının karttan yapılmış olması gerekmektedir. Aksi takdirde yüklenen bonus 2 Haziran 2027 tarihinde geri alınacaktır.

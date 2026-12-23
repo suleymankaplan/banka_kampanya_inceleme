@@ -71,8 +71,6 @@ export async function scrapeZiraat(): Promise<SyncBankResult> {
         url: base.officialUrl,
         title: base.title,
         categoryHint: base.category,
-        startDate: base.startDate,
-        endDate: base.endDate,
       });
     }
 
@@ -111,10 +109,10 @@ export async function scrapeZiraat(): Promise<SyncBankResult> {
     );
 
     const drafts: CampaignDraft[] = [];
-    let partialFailures = 0;
+    let partialFailures = pageResults.filter(r => r.status === 'rejected').length;
     for (const r of settled) {
       if (r.status === 'fulfilled' && r.value) drafts.push(r.value);
-      else if (r.status === 'rejected') partialFailures++;
+      else partialFailures++;
     }
 
     return {

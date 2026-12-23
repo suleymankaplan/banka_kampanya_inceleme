@@ -55,7 +55,7 @@ export function BankSourcesView({
             Banka Kaynakları &amp; Canlı Senkronizasyon
           </h1>
           <p className="mt-1 max-w-2xl text-sm text-slate-600">
-            Her bankanın resmi kampanya portalı canlı taranır; bot koruması (WAF) uygulayan portallar doğrulanmış güncel arşiv kayıtlarıyla desteklenir.
+            Her bankanın resmi kampanya portalı canlı taranır; bot koruması (WAF) uygulayan portallar tarihli arşiv kayıtlarıyla desteklenir.
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
             <span>
@@ -83,7 +83,7 @@ export function BankSourcesView({
         <button
           type="button"
           onClick={onSyncAll}
-          disabled={isSyncingAll}
+          disabled={isSyncingAll || Object.keys(syncingBankIds).length > 0}
           className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {isSyncingAll ? (
@@ -182,7 +182,9 @@ export function BankSourcesView({
                       className="font-mono-num text-[11px]"
                       title={bank.lastSyncedAt ?? undefined}
                     >
-                      Son tarama: {formatRelativeTimeTR(bank.lastSyncedAt)}
+                      Son başarılı tarama {formatRelativeTimeTR(bank.lastSyncedAt)}
+                      {bank.lastAttemptedAt && bank.lastAttemptedAt !== bank.lastSyncedAt &&
+                        ' • Son deneme ' + formatRelativeTimeTR(bank.lastAttemptedAt)}
                     </span>
                   </div>
 

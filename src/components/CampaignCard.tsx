@@ -11,8 +11,10 @@ import type { Campaign } from '../../shared/types';
 import {
   COMPACT_CATEGORY_LABELS,
   formatDeadlineLabel,
+  formatDateTR,
   formatPercent,
   formatTL,
+  formatSpend,
   getRestrictionPillLabel,
   getRiskTheme,
   sortRestrictionsByImpact,
@@ -69,7 +71,7 @@ export function CampaignCard({
                 {campaign.sourceType === 'live_scraped' ? (
                   <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200/80">
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    Canlı Çekildi
+                    Tarandı · {formatDateTR(campaign.lastCheckedAt)}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 rounded bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 ring-1 ring-inset ring-slate-200">
@@ -139,7 +141,7 @@ export function CampaignCard({
             </span>
             {campaign.minSpendTL !== null && (
               <span className="font-mono-num text-slate-500">
-                Min. {formatTL(campaign.minSpendTL)}
+                Min. {formatSpend(campaign)}
               </span>
             )}
           </div>

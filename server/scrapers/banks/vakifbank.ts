@@ -54,21 +54,19 @@ export async function scrapeVakifbank(): Promise<SyncBankResult> {
       mapWithConcurrency(baseline, DEFAULT_CONCURRENCY, (base) =>
         fetchVakifDetail(base.officialUrl, base.title, {
           categoryHint: base.category,
-          startDate: base.startDate,
-          endDate: base.endDate,
         }),
       ),
     ]);
 
     const drafts: CampaignDraft[] = [];
     const fetchedUrls = new Set<string>();
-    let partialFailures = 0;
+    let partialFailures = listingRes ? 0 : 1;
 
     for (const r of baselineSettled) {
       if (r.status === 'fulfilled' && r.value) {
         drafts.push(r.value);
         fetchedUrls.add(normalizeUrlForDedup(r.value.officialUrl));
-      } else if (r.status === 'rejected') {
+      } else {
         partialFailures++;
       }
     }
@@ -109,7 +107,7 @@ export async function scrapeVakifbank(): Promise<SyncBankResult> {
       );
       for (const r of extraSettled) {
         if (r.status === 'fulfilled' && r.value) drafts.push(r.value);
-        else if (r.status === 'rejected') partialFailures++;
+        else partialFailures++;
       }
     }
 

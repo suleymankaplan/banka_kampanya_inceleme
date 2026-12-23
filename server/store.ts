@@ -15,6 +15,7 @@ import type {
   SyncAllResult,
   SyncBankResult,
 } from '../shared/types';
+import { istanbulDay, isCampaignListing, normalizeUrlForDedup } from './scrapers/base';
 import { toTurkishLower } from './analyzer/restrictionExtractor';
 
 const ALL_CAMPAIGN_CATEGORIES: readonly CampaignCategory[] = [
@@ -61,7 +62,7 @@ export function readCampaignDatabase(dbPath = getDatabasePath()): CampaignDataba
 
   try {
     const raw = fs.readFileSync(dbPath, 'utf-8').trim();
-    if (!raw) return fallback;
+    if (!raw) throw new Error('Kampanya dosyası boş.');
     const parsed = JSON.parse(raw) as Partial<CampaignDatabase>;
 
     const banks = { ...fallback.banks };
@@ -72,6 +73,7 @@ export function readCampaignDatabase(dbPath = getDatabasePath()): CampaignDataba
           banks[bankId] = {
             syncStatus: record.syncStatus ?? 'verified_snapshot',
             lastSyncedAt: record.lastSyncedAt ?? null,
+            lastAttemptedAt: record.lastAttemptedAt ?? record.lastSyncedAt ?? null,
             liveCount: typeof record.liveCount === 'number' ? record.liveCount : 0,
             scraperNote: record.scraperNote,
           };
@@ -79,7 +81,8 @@ export function readCampaignDatabase(dbPath = getDatabasePath()): CampaignDataba
       }
     }
 
-    const campaigns = Array.isArray(parsed.campaigns) ? parsed.campaigns : [];
+    if (!Array.isArray(parsed.campaigns)) throw new Error('Kampanya dosyası geçersiz.');
+    const campaigns = visibleCampaigns(parsed.campaigns);
     return {
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
       banks,
@@ -87,8 +90,30 @@ export function readCampaignDatabase(dbPath = getDatabasePath()): CampaignDataba
     };
   } catch (err) {
     console.error(`[store] Failed to read ${dbPath}:`, err);
-    return fallback;
+    throw new Error('Kampanya veritabanı okunamadı. Mevcut dosya korundu.');
   }
+}
+
+function visibleCampaigns(campaigns: Campaign[]): Campaign[] {
+  const today = istanbulDay();
+  return campaigns.filter(c => {
+    const deadline = c.endDate ?? c.rewardExpiryDate;
+    return (!deadline || deadline >= today) && !isCampaignListing(c.rawTermsText);
+  });
+}
+
+// API reads share one immutable snapshot. Atomic replacements and local midnight
+// both invalidate it, even when the separate CLI scraper wrote the file.
+let cached: { key: string; db: CampaignDatabase } | undefined;
+export async function getApiDatabase(): Promise<CampaignDatabase> {
+  const dbPath = getDatabasePath();
+  const stat = await fs.promises.stat(dbPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  const key = [dbPath, stat?.ino, stat?.mtimeMs, stat?.size, istanbulDay()].join('|');
+  if (cached?.key !== key) cached = { key, db: readCampaignDatabase(dbPath) };
+  return cached.db;
 }
 
 export function writeCampaignDatabase(
@@ -100,6 +125,48 @@ export function writeCampaignDatabase(
   const tempPath = `${dbPath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tempPath, `${JSON.stringify(db, null, 2)}\n`, 'utf-8');
   fs.renameSync(tempPath, dbPath);
+  cached = undefined;
+}
+
+function applySync(db: CampaignDatabase, result: SyncBankResult): boolean {
+  const { bankId, lastAttemptedAt } = result;
+  const previous = db.banks[bankId];
+  const existing = db.campaigns.filter(c => c.bankId === bankId);
+  const incoming = visibleCampaigns(result.campaigns.filter(c => c.bankId === bankId));
+  const live = incoming.filter(c => c.sourceType === 'live_scraped');
+  const failed = !!result.error || !live.length || result.syncStatus === 'error' ||
+    result.syncStatus === 'verified_snapshot';
+  const partial = result.syncStatus === 'partial';
+  // Preserve previous detail pages on incomplete scans. Snapshots only fill gaps.
+  const selected: Campaign[] = [];
+  const ids = new Set<string>();
+  const urls = new Set<string>();
+  const add = (campaign: Campaign) => {
+    const url = normalizeUrlForDedup(campaign.officialUrl);
+    if (ids.has(campaign.id) || urls.has(url)) return;
+    ids.add(campaign.id);
+    urls.add(url);
+    selected.push(campaign);
+  };
+  if (failed && existing.length) {
+    db.banks[bankId] = {
+      ...previous, syncStatus: 'error', lastAttemptedAt, liveCount: 0,
+      scraperNote: 'Tarama başarısız. Son kayıtlar korundu. ' + (result.error ?? ''),
+    };
+    return false;
+  }
+  if (!failed) live.forEach(add);
+  if (partial) existing.forEach(add);
+  incoming.filter(c => c.sourceType === 'verified_snapshot').forEach(add);
+  db.campaigns = [...db.campaigns.filter(c => c.bankId !== bankId), ...selected];
+  db.banks[bankId] = {
+    syncStatus: failed ? (selected.length ? 'verified_snapshot' : 'error') : result.syncStatus,
+    lastAttemptedAt,
+    lastSyncedAt: failed ? previous.lastSyncedAt : result.lastSyncedAt,
+    liveCount: failed ? 0 : live.length,
+    scraperNote: result.scraperNote ?? result.error,
+  };
+  return !failed;
 }
 
 export function mergeSingleBankSyncResult(
@@ -107,18 +174,7 @@ export function mergeSingleBankSyncResult(
   dbPath = getDatabasePath(),
 ): CampaignDatabase {
   const db = readCampaignDatabase(dbPath);
-  const otherCampaigns = db.campaigns.filter((c) => c.bankId !== result.bankId);
-  const updatedCampaigns = [...otherCampaigns, ...result.campaigns];
-
-  db.banks[result.bankId] = {
-    syncStatus: result.syncStatus,
-    lastSyncedAt: result.lastSyncedAt,
-    liveCount: result.liveCount,
-    scraperNote: result.scraperNote ?? result.error,
-  };
-  db.campaigns = updatedCampaigns;
-  db.updatedAt = result.lastSyncedAt || new Date().toISOString();
-
+  if (applySync(db, result)) db.updatedAt = result.lastSyncedAt ?? result.lastAttemptedAt;
   writeCampaignDatabase(db, dbPath);
   return db;
 }
@@ -128,25 +184,26 @@ export function mergeAllBanksSyncResult(
   dbPath = getDatabasePath(),
 ): CampaignDatabase {
   const db = readCampaignDatabase(dbPath);
-  const touchedBanks = new Set<BankId>(result.results.map((r) => r.bankId));
-  const preservedCampaigns = db.campaigns.filter((c) => !touchedBanks.has(c.bankId));
-  const incomingCampaigns: Campaign[] = [];
-
-  for (const bankRes of result.results) {
-    db.banks[bankRes.bankId] = {
-      syncStatus: bankRes.syncStatus,
-      lastSyncedAt: bankRes.lastSyncedAt,
-      liveCount: bankRes.liveCount,
-      scraperNote: bankRes.scraperNote ?? bankRes.error,
-    };
-    incomingCampaigns.push(...bankRes.campaigns);
+  let updated = false;
+  for (const bank of result.results) {
+    if (applySync(db, bank)) updated = true;
   }
-
-  db.campaigns = [...preservedCampaigns, ...incomingCampaigns];
-  db.updatedAt = result.completedAt || new Date().toISOString();
-
+  if (updated) db.updatedAt = result.completedAt;
   writeCampaignDatabase(db, dbPath);
   return db;
+}
+
+export function persistedSyncReport(result: SyncBankResult, db: CampaignDatabase): SyncBankResult {
+  const bank = db.banks[result.bankId];
+  const campaigns = db.campaigns.filter(c => c.bankId === result.bankId);
+  return {
+    ...result,
+    ...bank,
+    lastAttemptedAt: result.lastAttemptedAt,
+    campaigns,
+    totalCount: campaigns.length,
+    snapshotCount: campaigns.filter(c => c.sourceType === 'verified_snapshot').length,
+  };
 }
 
 export function getBanksInfo(db = readCampaignDatabase()): BankInfo[] {
@@ -174,7 +231,8 @@ export function getBanksInfo(db = readCampaignDatabase()): BankInfo[] {
       syncStatus: bankRecord.syncStatus,
       lastSyncedAt: bankRecord.lastSyncedAt,
       campaignCount: bankCampaigns.length,
-      liveCount: Math.max(liveCampaignCount, bankRecord.liveCount || 0),
+      lastAttemptedAt: bankRecord.lastAttemptedAt,
+      liveCount: Math.min(liveCampaignCount, bankRecord.liveCount),
       clawbackCount,
       avgRiskScore,
       scraperNote: bankRecord.scraperNote,
@@ -287,7 +345,7 @@ export function queryCampaigns(
       case 'expiring_soon': {
         const dateDiff =
           parseSortableDate(a.endDate) - parseSortableDate(b.endDate);
-        if (dateDiff !== 0) return dateDiff;
+        if (dateDiff) return dateDiff;
         const expA = a.bonusExpiryDays ?? Number.POSITIVE_INFINITY;
         const expB = b.bonusExpiryDays ?? Number.POSITIVE_INFINITY;
         if (expA !== expB) return expA - expB;
@@ -331,7 +389,7 @@ export function getOverviewStats(db = readCampaignDatabase()): OverviewStats {
   }
 
   const restrictionCounts = new Map<RestrictionCategory, number>();
-  let liveCampaigns = 0;
+  const liveCampaigns = banks.reduce((sum, b) => sum + b.liveCount, 0);
   let verifiedSnapshotCampaigns = 0;
   let clawbackCampaigns = 0;
   let commitmentCampaigns = 0;
@@ -342,8 +400,7 @@ export function getOverviewStats(db = readCampaignDatabase()): OverviewStats {
   let riskSum = 0;
 
   for (const c of campaigns) {
-    if (c.sourceType === 'live_scraped') liveCampaigns++;
-    else verifiedSnapshotCampaigns++;
+    if (c.sourceType === 'verified_snapshot') verifiedSnapshotCampaigns++;
 
     if (c.hasClawbackRisk) clawbackCampaigns++;
     if (hasCommitmentRestriction(c)) commitmentCampaigns++;

@@ -15,9 +15,11 @@ import type { AnalyzeResponse } from '../../shared/types';
 import { analyzeCampaign, ApiError } from '../lib/api';
 import {
   formatCommitmentLabel,
+  hasCommitment,
   formatExpiryLabel,
   formatPercent,
   formatTL,
+  formatSpend,
   getRiskTheme,
   sortRestrictionsByImpact,
 } from '../lib/format';
@@ -332,7 +334,7 @@ export function FinePrintAnalyzer() {
       {result && (
         <div className="animate-slide-up space-y-5">
           {/* Red Clawback / Commitment Warning Banner */}
-          {(result.hasClawbackRisk || result.commitmentMonths !== null) && (
+          {(result.hasClawbackRisk || hasCommitment(result)) && (
             <div className="rounded-2xl border border-red-300 bg-red-50 p-4 sm:p-5">
               <div className="flex items-start gap-3">
                 <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-red-600 text-white">
@@ -340,14 +342,16 @@ export function FinePrintAnalyzer() {
                 </div>
                 <div>
                   <h2 className="font-display text-base font-extrabold text-red-900">
-                    {result.hasClawbackRisk && result.commitmentMonths
-                      ? `DİKKAT: ${formatCommitmentLabel(result.commitmentMonths)} Taahhüt ve Bonus Geri Alım (Clawback) Tuzağı!`
+                    {hasCommitment(result) && !result.commitmentMonths
+                      ? (result.hasClawbackRisk ? 'Taahhüt ve geri alım riski' : 'Taahhüt süresi belirtilmemiş')
+                      : result.hasClawbackRisk && result.commitmentMonths
+                      ? `DİKKAT: ${formatCommitmentLabel(result)} Taahhüt ve Bonus Geri Alım (Clawback) Tuzağı!`
                       : result.hasClawbackRisk
                         ? 'DİKKAT: Kazanılan Bonus / Puan Geri Alınabilir (Clawback)!'
-                        : `DİKKAT: ${formatCommitmentLabel(result.commitmentMonths)} Açık Kalma Taahhüdü Tespit Edildi`}
+                        : `DİKKAT: ${formatCommitmentLabel(result)} Açık Kalma Taahhüdü Tespit Edildi`}
                   </h2>
                   <p className="mt-1 text-sm leading-relaxed text-red-800">
-                    Metinde erken iptal, iade veya şart ihlali halinde verilen ödülün geri alınacağına ya da belirli ay boyunca kesintisiz açık kalma şartına dair kritik ifadeler tespit edildi.
+                    Katılmadan önce aşağıdaki koşulları ve metinde işaretlenen hükümleri kontrol edin.
                   </p>
                 </div>
               </div>
@@ -402,7 +406,7 @@ export function FinePrintAnalyzer() {
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
                 <span className="block text-[11px] font-medium text-slate-500">Min. Harcama</span>
                 <span className="mt-0.5 block font-mono-num text-sm font-bold text-slate-900">
-                  {formatTL(result.minSpendTL)}
+                  {formatSpend(result)}
                 </span>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
@@ -415,10 +419,10 @@ export function FinePrintAnalyzer() {
                 <span className="block text-[11px] font-medium text-slate-500">Taahhüt</span>
                 <span
                   className={`mt-0.5 block font-mono-num text-sm font-bold ${
-                    result.commitmentMonths ? 'text-red-600' : 'text-emerald-700'
+                    hasCommitment(result) ? 'text-red-600' : 'text-emerald-700'
                   }`}
                 >
-                  {formatCommitmentLabel(result.commitmentMonths)}
+                  {formatCommitmentLabel(result)}
                 </span>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 col-span-2 sm:col-span-1">

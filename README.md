@@ -36,9 +36,24 @@ npm start
 ## Diğer Komutlar
 
 ```bash
-npm test         # Türkçe kısıtlılık analiz motoru birim testleri (Vitest)
+npm test          # Analiz, tarama, veri saklama, API ve arayüz testleri
 npm run typecheck # TypeScript tip kontrolü
 ```
+
+## Veri güncelliği ve hesaplamalar
+
+- Uygulama kampanyanın son katılım gününü `endDate`, ödülün yükleme ve son kullanım günlerini `rewardLoadDate` ve `rewardExpiryDate` alanlarında tutar. İstanbul saatine göre süresi dolan kampanyalar listeden çıkar.
+- `lastAttemptedAt` son tarama denemesini, `lastSyncedAt` son canlı veri alınan zamanı gösterir. Bir banka yanıt vermediğinde uygulama önceki kayıtlarını korur. Önceki kayıt yoksa geçerli arşiv verilerini araştırma tarihiyle gösterir.
+- `minSpendTL` hesaplanabilen toplam harcama tutarıdır. Çok işlemli kampanyalarda `transactionCount` ve `perTransactionTL` işlem sayısını ve işlem başına alt sınırı gösterir. Açık indirim oranı varsa `discountPct` kullanılır. Birden çok kampanyanın toplam ödülü için ortak bir eşik doğrulanamadığında kazanç oranı boş bırakılır.
+- Analiz kuralları metindeki ifadelerden çıkarım yapar. Ayrıntı ekranındaki alıntıları ve banka koşullarını kontrol edin.
+
+## Çalıştırma ve test sınırları
+
+- `CAMPAIGNS_DB_PATH` ile farklı bir JSON dosyası seçilebilir. API, okunan veriyi dosya değişene veya İstanbul'da yeni gün başlayana kadar bellekte tutar.
+- Bir dakikada istemci IP'si başına 12 tarama ve 30 analiz isteği kabul edilir. Limit aşımında HTTP 429 ve `Retry-After`, aynı banka için devam eden tarama varsa HTTP 409 döner. Tüm bankaları tarama işlemi tekil taramalarla çakışamaz.
+- Kilit ve istek sayaçları tek API sürecinde çalışır. Aynı dosya üzerinde komut satırı taramasını ve API taramasını eşzamanlı çalıştırmayın. Birden çok sunucu için paylaşımlı kilit ve sayaç gerekir.
+- Analiz metni en fazla 60.000 karakter olabilir. URL analizinde indirme sınırı 3.000.000 bayt, banka tarayıcılarında 8.000.000 bayttır. Her yönlendirmenin hedefi yeniden denetlenir.
+- Testler banka yanıtlarını yerel örneklerle taklit eder. API testleri geçici bir dizin ve `127.0.0.1` üzerinde geçici bir port kullanır.
 
 ## API Uç Noktaları
 

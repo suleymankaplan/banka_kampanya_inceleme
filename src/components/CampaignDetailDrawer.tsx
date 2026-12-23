@@ -17,11 +17,14 @@ import {
 import type { Campaign } from '../../shared/types';
 import {
   formatCommitmentLabel,
+  hasCommitment,
   formatDeadlineLabel,
+  formatDateTR,
   formatExpiryLabel,
   formatPercent,
   formatRelativeTimeTR,
   formatTL,
+  formatSpend,
   getRiskTheme,
   sortRestrictionsByImpact,
 } from '../lib/format';
@@ -151,7 +154,7 @@ export function CampaignDetailDrawer({
         {/* Scrollable Body */}
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5 sm:px-6 scrollbar-subtle">
           {/* High-Visibility Red Clawback / Commitment Alert Banner */}
-          {(campaign.hasClawbackRisk || campaign.commitmentMonths !== null) && (
+          {(campaign.hasClawbackRisk || hasCommitment(campaign)) && (
             <div className="rounded-xl border border-red-300 bg-red-50 p-4">
               <div className="flex items-start gap-3">
                 <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-600 text-white">
@@ -159,14 +162,18 @@ export function CampaignDetailDrawer({
                 </div>
                 <div className="min-w-0">
                   <h3 className="font-display text-sm font-extrabold text-red-900">
-                    {campaign.hasClawbackRisk && campaign.commitmentMonths
-                      ? `Kritik Uyarı: ${formatCommitmentLabel(campaign.commitmentMonths)} Taahhüt & Ödül Geri Alım (Clawback) Riski`
+                    {hasCommitment(campaign) && !campaign.commitmentMonths
+                      ? (campaign.hasClawbackRisk ? 'Taahhüt ve geri alım riski' : 'Taahhüt süresi belirtilmemiş')
+                      : campaign.hasClawbackRisk && campaign.commitmentMonths
+                      ? `Kritik Uyarı: ${formatCommitmentLabel(campaign)} Taahhüt & Ödül Geri Alım (Clawback) Riski`
                       : campaign.hasClawbackRisk
                         ? 'Kritik Uyarı: Verilen Ödül / Bonus Geri Alınabilir (Clawback)'
-                        : `Dikkat: ${formatCommitmentLabel(campaign.commitmentMonths)} Açık Kalma Taahhüdü`}
+                        : `Dikkat: ${formatCommitmentLabel(campaign)} Açık Kalma Taahhüdü`}
                   </h3>
                   <p className="mt-1 text-xs leading-relaxed text-red-800">
-                    {campaign.hasClawbackRisk && campaign.commitmentMonths
+                    {hasCommitment(campaign) && !campaign.commitmentMonths
+                      ? 'Açık kalma veya ödeme şartının ne kadar sürdüğünü bankadan teyit edin.'
+                      : campaign.hasClawbackRisk && campaign.commitmentMonths
                       ? `Bu kampanyada verilen ödülü korumak için ilgili talimatı veya ürünü en az ${campaign.commitmentMonths} ay boyunca iptal etmeden aktif tutmanız gerekiyor. Erken iptal durumunda kazandığınız bonus/puan karta borç olarak geri yansıtılır.`
                       : campaign.hasClawbackRisk
                         ? 'İşlem iptali, ürün iadesi veya kampanya şartlarının bozulması halinde kazanılan ödül/puan tutarı bankanız tarafından geri alınabilir ya da kart ekstrenize borç yazılabilir.'
@@ -208,7 +215,7 @@ export function CampaignDetailDrawer({
                 </span>
                 <span className="mt-1 block font-mono-num text-sm font-bold text-slate-900">
                   {campaign.minSpendTL !== null
-                    ? formatTL(campaign.minSpendTL)
+                    ? formatSpend(campaign)
                     : 'Koşula Bağlı'}
                 </span>
               </div>
@@ -226,10 +233,10 @@ export function CampaignDetailDrawer({
                 </span>
                 <span
                   className={`mt-1 block font-mono-num text-sm font-bold ${
-                    campaign.commitmentMonths ? 'text-red-600' : 'text-emerald-700'
+                    hasCommitment(campaign) ? 'text-red-600' : 'text-emerald-700'
                   }`}
                 >
-                  {formatCommitmentLabel(campaign.commitmentMonths)}
+                  {formatCommitmentLabel(campaign)}
                 </span>
               </div>
 
@@ -271,6 +278,8 @@ export function CampaignDetailDrawer({
                 </span>
                 <span className="mt-1 block font-mono-num text-xs font-bold text-slate-800">
                   {formatDeadlineLabel(campaign)}
+                  {campaign.rewardLoadDate && <span className="block">Ödül yükleme {formatDateTR(campaign.rewardLoadDate)}</span>}
+                  {campaign.rewardExpiryDate && <span className="block">Son kullanım {formatDateTR(campaign.rewardExpiryDate)}</span>}
                 </span>
               </div>
             </div>

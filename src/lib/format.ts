@@ -1,6 +1,7 @@
 import type {
   BankSyncStatus,
   Campaign,
+  CampaignMetrics,
   CampaignCategory,
   Restriction,
   RestrictionCategory,
@@ -141,6 +142,7 @@ const trPercentFormatter = new Intl.NumberFormat('tr-TR', {
 });
 
 const trDateFormatter = new Intl.DateTimeFormat('tr-TR', {
+  timeZone: 'Europe/Istanbul',
   day: 'numeric',
   month: 'short',
   year: 'numeric',
@@ -201,7 +203,23 @@ export function formatRelativeTimeTR(dateStr?: string | null): string {
   return formatDateTR(dateStr);
 }
 
-export function formatCommitmentLabel(months: number | null | undefined): string {
+type Commitment = Pick<Campaign, 'commitmentMonths' | 'restrictions'>;
+
+export function hasCommitment(item: Commitment): boolean {
+  return item.commitmentMonths !== null || item.restrictions.some(r => r.category === 'commitment');
+}
+
+export function formatSpend(item: CampaignMetrics): string {
+  const { minSpendTL, transactionCount, perTransactionTL } = item;
+  const total = formatTL(minSpendTL);
+  return transactionCount && perTransactionTL
+    ? total + ' (' + transactionCount + ' × ' + formatTL(perTransactionTL) + ')'
+    : total;
+}
+
+export function formatCommitmentLabel(item: Commitment): string {
+  const months = item.commitmentMonths;
+  if (!months && hasCommitment(item)) return 'Taahhüt var, süre belirsiz';
   if (!months || months <= 0) return 'Taahhüt Yok';
   if (months === 12) return '12 Ay (1 Yıl)';
   if (months === 24) return '24 Ay (2 Yıl)';
@@ -220,7 +238,7 @@ export function formatDeadlineLabel(campaign: Campaign): string {
   if (campaign.isOngoing) {
     return 'Devam Ediyor';
   }
-  return 'Süresiz / Güncel';
+  return 'Bitiş tarihi belirtilmemiş';
 }
 
 export function getSyncStatusMeta(status: BankSyncStatus): {
@@ -249,7 +267,7 @@ export function getSyncStatusMeta(status: BankSyncStatus): {
       };
     case 'error':
       return {
-        label: 'Erişim Kısıtlı',
+        label: 'Tarama başarısız',
         bg: '#FEF2F2',
         text: '#B91C1C',
         border: '#FECACA',

@@ -11,8 +11,10 @@ import { BANK_MAP, CAMPAIGN_CATEGORY_LABELS } from '../../shared/banks';
 import type { Campaign } from '../../shared/types';
 import {
   formatCommitmentLabel,
+  hasCommitment,
   formatDeadlineLabel,
   formatTL,
+  formatSpend,
   sortRestrictionsByImpact,
 } from '../lib/format';
 import { BankBadge } from './BankBadge';
@@ -61,10 +63,10 @@ export function FeaturedTrapSpotlight({
               Geri Alma (Clawback) Riski
             </span>
           )}
-          {campaign.commitmentMonths && (
+          {hasCommitment(campaign) && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-mono-num text-[11px] font-semibold text-amber-800">
               <CalendarClock className="h-3 w-3" />
-              {formatCommitmentLabel(campaign.commitmentMonths)} Taahhüt
+              {formatCommitmentLabel(campaign)}{campaign.commitmentMonths ? ' Taahhüt' : ''}
             </span>
           )}
         </div>
@@ -112,7 +114,7 @@ export function FeaturedTrapSpotlight({
                     Min. Harcama
                   </span>
                   <span className="font-mono-num text-sm font-semibold text-slate-700">
-                    {formatTL(campaign.minSpendTL)}
+                    {formatSpend(campaign)}
                   </span>
                 </div>
               )}

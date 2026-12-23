@@ -44,8 +44,8 @@ export async function scrapeIsbank(): Promise<SyncBankResult> {
           bankId: 'isbank',
           title: extracted.title || base.title,
           sourceCategoryHint: base.category,
-          startDate: base.startDate,
-          endDate: base.endDate,
+
+
           officialUrl: finalUrl || base.officialUrl,
           rawTermsText: extracted.text,
           sourceType: 'live_scraped',
@@ -55,13 +55,13 @@ export async function scrapeIsbank(): Promise<SyncBankResult> {
 
     const drafts: CampaignDraft[] = [];
     const fetchedUrls = new Set<string>();
-    let partialFailures = 0;
+    let partialFailures = feedResults.filter(r => r.status === 'rejected').length;
 
     for (const r of baselineSettled) {
       if (r.status === 'fulfilled' && r.value) {
         drafts.push(r.value);
         fetchedUrls.add(normalizeUrlForDedup(r.value.officialUrl));
-      } else if (r.status === 'rejected') {
+      } else {
         partialFailures++;
       }
     }
@@ -140,7 +140,7 @@ export async function scrapeIsbank(): Promise<SyncBankResult> {
 
       for (const r of extraSettled) {
         if (r.status === 'fulfilled' && r.value) drafts.push(r.value);
-        else if (r.status === 'rejected') partialFailures++;
+        else partialFailures++;
       }
     }
 

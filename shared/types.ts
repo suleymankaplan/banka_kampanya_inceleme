@@ -30,6 +30,7 @@ export interface BankMetadata {
 export interface BankInfo extends BankMetadata {
   syncStatus: BankSyncStatus;
   lastSyncedAt: string | null;
+  lastAttemptedAt?: string | null;
   campaignCount: number;
   liveCount: number;
   clawbackCount: number;
@@ -82,18 +83,26 @@ export interface HighlightSpan {
   label: string;
 }
 
-export interface Campaign {
+export interface CampaignMetrics {
+  rewardAmountTL: number | null;
+  minSpendTL: number | null;
+  perTransactionTL: number | null;
+  transactionCount: number | null;
+  discountPct: number | null;
+  effectiveReturnPct: number | null;
+}
+
+export interface Campaign extends CampaignMetrics {
   id: string;
   bankId: BankId;
   title: string;
   shortSummary: string;
   rewardText: string;
-  rewardAmountTL: number | null;
-  minSpendTL: number | null;
-  effectiveReturnPct: number | null;
   category: CampaignCategory;
   startDate?: string;
-  endDate?: string;
+  endDate?: string; // Last eligible participation day
+  rewardLoadDate?: string;
+  rewardExpiryDate?: string;
   isOngoing?: boolean;
   officialUrl: string;
   cardBrands: string[];
@@ -115,6 +124,7 @@ export interface Campaign {
 export interface BankDatabaseRecord {
   syncStatus: BankInfo['syncStatus'];
   lastSyncedAt: string | null;
+  lastAttemptedAt?: string | null;
   liveCount: number;
   scraperNote?: string;
 }
@@ -132,7 +142,7 @@ export interface AnalyzeRequest {
   bankId?: BankId;
 }
 
-export interface AnalyzeResponse {
+export interface AnalyzeResponse extends CampaignMetrics {
   title: string;
   summary: string;
   riskScore: number;
@@ -140,9 +150,6 @@ export interface AnalyzeResponse {
   hasClawbackRisk: boolean;
   commitmentMonths: number | null;
   bonusExpiryDays: number | null;
-  rewardAmountTL: number | null;
-  minSpendTL: number | null;
-  effectiveReturnPct: number | null;
   restrictions: Restriction[];
   checklist: string[];
   highlightSpans: HighlightSpan[];
@@ -178,7 +185,8 @@ export interface SyncBankResult {
   snapshotCount: number;
   totalCount: number;
   campaigns: Campaign[];
-  lastSyncedAt: string;
+  lastSyncedAt: string | null;
+  lastAttemptedAt: string;
   durationMs: number;
   scraperNote?: string;
   error?: string;
